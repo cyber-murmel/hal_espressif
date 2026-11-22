@@ -41,7 +41,7 @@
 #define DR_REG_APB_CTRL_BASE                    0x60026000 /* Old name for SYSCON, to be removed */
 #define DR_REG_I2C1_EXT_BASE                    0x60027000
 #define DR_REG_SDMMC_BASE                       0x60028000
-#define DR_REG_PERI_BACKUP_BASE                 0x6002A000
+#define DR_REG_PERI_BACKUP_BASE                 0x6001A000
 #define DR_REG_TWAI_BASE                        0x6002B000
 #define DR_REG_PWM1_BASE                        0x6002C000
 #define DR_REG_I2S1_BASE                        0x6002D000
