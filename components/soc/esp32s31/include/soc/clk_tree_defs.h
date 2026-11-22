@@ -791,7 +791,7 @@ typedef enum {
 typedef enum {
     EMAC_PTP_CLK_SRC_XTAL = SOC_MOD_CLK_XTAL,
     EMAC_PTP_CLK_SRC_PLL_F80M = SOC_MOD_CLK_PLL_F80M,
-    EMAC_PTP_CLK_SRC_DEFAULT = SOC_MOD_CLK_XTAL,
+    EMAC_PTP_CLK_SRC_DEFAULT = SOC_MOD_CLK_PLL_F80M,
 } soc_periph_emac_ptp_clk_src_t;
 
 #ifdef __cplusplus
