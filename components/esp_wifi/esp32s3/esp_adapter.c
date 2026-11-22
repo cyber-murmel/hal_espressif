@@ -15,6 +15,7 @@
 #include <zephyr/sys/printk.h>
 #include <zephyr/random/random.h>
 #include <zephyr/drivers/interrupt_controller/intc_esp32.h>
+#include <zephyr/sw_isr_table.h>
 #include <zephyr/logging/log.h>
 
 #include "esp_types.h"
@@ -172,21 +173,142 @@ static void wifi_delete_queue_wrapper(void *queue)
     wifi_delete_queue(queue);
 }
 
+/*
+ * The CPU interrupts the library installs, kept so that they can be undone: a library that is
+ * deinitialized (esp_wifi_adapter_release_isrs()) must not leave sources routed to a handler that
+ * is going away.
+ */
+#define WIFI_INTR_MAX 8
+
+static struct {
+	uint8_t cpu;
+	uint8_t source;
+	uint8_t num;
+} wifi_routes[WIFI_INTR_MAX];
+static size_t wifi_route_count;
+
+/* A CPU interrupt line with a handler, and the CPU whose enable bit it set. */
+static struct {
+	uint8_t num;
+	uint8_t cpu;
+} wifi_isrs[WIFI_INTR_MAX];
+static size_t wifi_isr_count;
+
+static void wifi_route_forget(uint32_t source, uint32_t num)
+{
+	for (size_t i = 0; i < wifi_route_count; i++) {
+		if (wifi_routes[i].source == source && wifi_routes[i].num == num) {
+			wifi_routes[i] = wifi_routes[--wifi_route_count];
+			return;
+		}
+	}
+}
+
 static void set_intr_wrapper(int32_t cpu_no, uint32_t intr_source, uint32_t intr_num, int32_t intr_prio)
 {
-    esp_rom_route_intr_matrix(cpu_no, intr_source, intr_num);
+	wifi_route_forget(intr_source, intr_num);
+	if (wifi_route_count < WIFI_INTR_MAX) {
+		wifi_routes[wifi_route_count].cpu = cpu_no;
+		wifi_routes[wifi_route_count].source = intr_source;
+		wifi_routes[wifi_route_count].num = intr_num;
+		wifi_route_count++;
+	} else {
+		LOG_WRN("interrupt %u not recorded, it will not be released", intr_source);
+	}
+	esp_rom_route_intr_matrix(cpu_no, intr_source, intr_num);
 }
 
 static void clear_intr_wrapper(uint32_t intr_source, uint32_t intr_num)
 {
-
+	/* The source is routed on both CPUs' matrices: park it on the invalid line on both. */
+	for (int cpu = 0; cpu < CONFIG_MP_MAX_NUM_CPUS; cpu++) {
+		esp_rom_route_intr_matrix(cpu, intr_source, ETS_INVALID_INUM);
+	}
+	wifi_route_forget(intr_source, intr_num);
 }
 
 static void set_isr_wrapper(int32_t n, void *f, void *arg)
 {
+	size_t i;
+
 	irq_disable(n);
 	irq_connect_dynamic(n, 0, f, arg, 0);
 	irq_enable(n);
+
+	for (i = 0; i < wifi_isr_count && wifi_isrs[i].num != n; i++) {
+	}
+	if (i == WIFI_INTR_MAX) {
+		LOG_WRN("interrupt line %d not recorded, it will not be released", (int)n);
+		return;
+	}
+	wifi_isrs[i].num = n;
+	wifi_isrs[i].cpu = arch_curr_cpu()->id;
+	if (i == wifi_isr_count) {
+		wifi_isr_count++;
+	}
+}
+
+/* The enable bits are per CPU: this runs on the CPU that set them. */
+static void wifi_isrs_release_here(void)
+{
+	unsigned int cpu = arch_curr_cpu()->id;
+
+	for (size_t i = 0; i < wifi_isr_count; i++) {
+		if (wifi_isrs[i].cpu == cpu) {
+			irq_disable(wifi_isrs[i].num);
+		}
+	}
+}
+
+#if defined(CONFIG_SMP) && defined(CONFIG_SCHED_CPU_MASK)
+static K_THREAD_STACK_DEFINE(wifi_release_stack, 1024);
+static struct k_thread wifi_release_thread;
+
+static void wifi_release_entry(void *p1, void *p2, void *p3)
+{
+	ARG_UNUSED(p1);
+	ARG_UNUSED(p2);
+	ARG_UNUSED(p3);
+	wifi_isrs_release_here();
+}
+#endif
+
+void esp_wifi_adapter_release_isrs(void)
+{
+	/* Sources first, so that nothing fires into the handler that goes next. */
+	for (size_t i = 0; i < wifi_route_count; i++) {
+		for (int cpu = 0; cpu < CONFIG_MP_MAX_NUM_CPUS; cpu++) {
+			esp_rom_route_intr_matrix(cpu, wifi_routes[i].source, ETS_INVALID_INUM);
+		}
+	}
+	wifi_route_count = 0;
+
+	/* Each line on the CPU that enabled it, then back to the spurious handler. */
+	wifi_isrs_release_here();
+#if defined(CONFIG_SMP) && defined(CONFIG_SCHED_CPU_MASK)
+	for (int cpu = 0; cpu < CONFIG_MP_MAX_NUM_CPUS; cpu++) {
+		bool other = false;
+
+		for (size_t i = 0; i < wifi_isr_count; i++) {
+			other = other || (wifi_isrs[i].cpu == cpu && cpu != arch_curr_cpu()->id);
+		}
+		if (!other) {
+			continue;
+		}
+		k_tid_t tid = k_thread_create(&wifi_release_thread, wifi_release_stack,
+					      K_THREAD_STACK_SIZEOF(wifi_release_stack),
+					      wifi_release_entry, NULL, NULL, NULL,
+					      K_HIGHEST_APPLICATION_THREAD_PRIO, 0, K_FOREVER);
+
+		k_thread_cpu_pin(tid, cpu);
+		k_thread_start(tid);
+		k_thread_join(tid, K_SECONDS(1));
+	}
+#endif
+	for (size_t i = 0; i < wifi_isr_count; i++) {
+		irq_connect_dynamic(wifi_isrs[i].num, 0, z_irq_spurious, NULL, 0);
+	}
+	wifi_isr_count = 0;
 }
 
 static void intr_on(unsigned int mask)

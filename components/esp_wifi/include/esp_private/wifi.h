@@ -1259,6 +1259,15 @@ esp_err_t esp_wifi_set_vendor_ie_with_ret_cb(esp_vendor_ie_cb_with_ret_t cb, voi
  */
 void wifi_assert(bool expr, const char *file, const char *func, int line);
 
+/**
+ * @brief Undo the interrupts the library installed (ESP32-S3 adapter).
+ *
+ * Routes every source the library routed to the invalid CPU interrupt on all CPUs, disables
+ * each line on the CPU that enabled it and puts the spurious handler back. Call it after
+ * esp_wifi_deinit(), once nothing in the library runs.
+ */
+void esp_wifi_adapter_release_isrs(void);
+
 #ifdef __cplusplus
 }
 #endif
